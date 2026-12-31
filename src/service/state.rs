@@ -384,10 +384,8 @@ impl State {
                     // so notify HA optimistically with the new state.
                     if device.device_type() == DeviceType::Fan {
                         {
-                            let mut dev =
-                                self.device_mut(&device.sku, &device.id).await;
-                            let mut status =
-                                dev.iot_device_status.clone().unwrap_or_default();
+                            let mut dev = self.device_mut(&device.sku, &device.id).await;
+                            let mut status = dev.iot_device_status.clone().unwrap_or_default();
                             status.on = on;
                             dev.set_iot_device_status(status);
                         }
@@ -573,7 +571,9 @@ impl State {
                         "workMode": 1,
                         "modeValue": percent
                     });
-                    log::info!("Using Platform API workMode to set {device} fan speed to {percent}");
+                    log::info!(
+                        "Using Platform API workMode to set {device} fan speed to {percent}"
+                    );
                     client.control_device(info, cap, value).await?;
                     return Ok(());
                 }
@@ -591,10 +591,8 @@ impl State {
                 log::info!("Using IoT ptReal to set {device} fan speed to {speed}");
                 // BLE write format: [0x33, cmd=0x05, slot=0x01, speed]
                 // finish() zero-pads to 19 bytes and appends XOR checksum.
-                let b64 = crate::ble::Base64HexBytes::with_bytes(vec![
-                    0x33, 0x05, 0x01, speed,
-                ])
-                .base64();
+                let b64 =
+                    crate::ble::Base64HexBytes::with_bytes(vec![0x33, 0x05, 0x01, speed]).base64();
                 iot.send_real(&info.entry, b64).await?;
                 return Ok(());
             }
@@ -613,10 +611,10 @@ impl State {
             if let Some(info) = &device.http_device_info {
                 if info.capability_by_instance("oscillationToggle").is_some() {
                     log::info!("Using Platform API to set {device} oscillation to {on}");
-                    client.set_toggle_state(info, "oscillationToggle", on).await?;
-                    self.device_mut(&device.sku, &device.id)
-                        .await
-                        .fan_oscillate = Some(on);
+                    client
+                        .set_toggle_state(info, "oscillationToggle", on)
+                        .await?;
+                    self.device_mut(&device.sku, &device.id).await.fan_oscillate = Some(on);
                     return Ok(());
                 }
             }
@@ -636,9 +634,7 @@ impl State {
                 let sync = fan_oscillation_packet(0x3A, on, range);
                 iot.send_multi_sync(&info.entry, Base64HexBytes::with_bytes(sync).base64())
                     .await?;
-                self.device_mut(&device.sku, &device.id)
-                    .await
-                    .fan_oscillate = Some(on);
+                self.device_mut(&device.sku, &device.id).await.fan_oscillate = Some(on);
                 // The device doesn't always send AA 1D back for OFF commands,
                 // so push the state to HA immediately rather than waiting for
                 // the device echo to trigger notify_of_state_change.
@@ -854,9 +850,15 @@ mod test {
             fan_oscillation_packet(0x3A, true, range),
             vec![0x3A, 0x1D, 1, 0x03, 0x3C, 0x05, 0x46]
         );
-        assert_eq!(fan_oscillation_packet(0x3A, true, None), vec![0x3A, 0x1D, 1]);
+        assert_eq!(
+            fan_oscillation_packet(0x3A, true, None),
+            vec![0x3A, 0x1D, 1]
+        );
         // The range must never accompany "off"
-        assert_eq!(fan_oscillation_packet(0x33, false, range), vec![0x33, 0x1D, 0]);
+        assert_eq!(
+            fan_oscillation_packet(0x33, false, range),
+            vec![0x33, 0x1D, 0]
+        );
     }
 }
 

@@ -538,7 +538,10 @@ async fn run_iot_subscriber(
                                                     }
                                                 }
                                                 // H7105 oscillation: [AA, 1D, OSC, param0, param1, param2, param3, ...]
-                                                else if b.len() >= 3 && b[0] == 0xAA && b[1] == 0x1D {
+                                                else if b.len() >= 3
+                                                    && b[0] == 0xAA
+                                                    && b[1] == 0x1D
+                                                {
                                                     let osc = b[2] != 0;
                                                     log::debug!(
                                                         "Fan oscillation for {sku}: osc={osc}"
