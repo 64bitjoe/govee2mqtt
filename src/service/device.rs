@@ -11,6 +11,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+/// Consider a device to be offline once it has this many
+/// status requests outstanding
+const MAX_UNANSWERED_IOT_POLLS: u32 = 3;
+
 #[derive(Default, Clone, Debug)]
 pub struct Device {
     pub sku: String,
@@ -46,9 +50,13 @@ pub struct Device {
     /// Bytes 3-6 from the AA 1D oscillation status packet.
     /// Used by H7105 fans in the multiSync oscillation write command.
     pub fan_oscillate_params: Option<[u8; 4]>,
-    /// Cached IoT op.command base64 strings from the last status response.
-    /// Used by H7105 fans to replay the full slot state when changing speed.
-    pub fan_iot_op_commands: Vec<String>,
+    /// How many IoT status requests we have sent since we last heard from
+    /// the device. Requests to an offline device succeed (they are just
+    /// QoS 0 publishes) so this is the only way to tell that it is gone.
+    pub unanswered_iot_polls: u32,
+    /// True once the device itself has reported in via IoT. Unlike
+    /// `iot_device_status`, this is never set by optimistic updates.
+    pub heard_from_via_iot: bool,
 
     pub last_polled: Option<DateTime<Utc>>,
 
@@ -174,8 +182,26 @@ impl Device {
                     *POLL_INTERVAL
                 }
             }
+            // Confirm quickly whether a quiet fan is really gone, then
+            // keep checking often enough to notice when it comes back.
+            DeviceType::Fan => match self.unanswered_iot_polls {
+                0 => *POLL_INTERVAL,
+                1..MAX_UNANSWERED_IOT_POLLS => chrono::Duration::seconds(60),
+                _ => chrono::Duration::seconds(300),
+            },
             _ => *POLL_INTERVAL,
         }
+    }
+
+    /// Record that we heard from the device itself via IoT
+    pub fn note_iot_report(&mut self) {
+        self.unanswered_iot_polls = 0;
+        self.heard_from_via_iot = true;
+    }
+
+    /// Whether the device is answering our IoT status requests
+    pub fn is_responding_via_iot(&self) -> bool {
+        self.heard_from_via_iot && self.unanswered_iot_polls < MAX_UNANSWERED_IOT_POLLS
     }
 
     pub fn ip_addr(&self) -> Option<IpAddr> {
@@ -623,6 +649,34 @@ impl Device {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn iot_responsiveness() {
+        let mut device = Device::new("H7105", "AA:BB:CC:DD:EE:FF:42:2A");
+        assert_eq!(device.device_type(), DeviceType::Fan);
+        // Never heard from it: do not claim to know its state
+        assert!(!device.is_responding_via_iot());
+
+        // An optimistic update is not evidence that the device is there
+        device.set_iot_device_status(LanDeviceStatus::default());
+        assert!(!device.is_responding_via_iot());
+
+        device.note_iot_report();
+        assert!(device.is_responding_via_iot());
+        assert_eq!(device.preferred_poll_interval(), *POLL_INTERVAL);
+
+        // One or two lost replies are tolerated, but retried promptly
+        device.unanswered_iot_polls = 2;
+        assert!(device.is_responding_via_iot());
+        assert!(device.preferred_poll_interval() < *POLL_INTERVAL);
+
+        device.unanswered_iot_polls = 3;
+        assert!(!device.is_responding_via_iot());
+
+        // and it recovers as soon as it reports in
+        device.note_iot_report();
+        assert!(device.is_responding_via_iot());
+    }
 
     #[test]
     fn name_compute() {

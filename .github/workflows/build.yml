@@ -27,6 +27,10 @@ on:
 
 env:
   IMAGE: ghcr.io/64bitjoe/govee2mqtt
+  # The Home Assistant base image for the add-on, and the identity that must
+  # have signed it.
+  ADDON_BASE_IMAGE: ghcr.io/home-assistant/base-debian:bookworm
+  ADDON_BASE_IDENTITY: https://github.com/home-assistant/docker-base/.*
 
 jobs:
   build:
@@ -153,7 +157,15 @@ jobs:
           docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
   addon:
     if: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || github.event_name == 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
     needs:
       - merge
     permissions:
@@ -162,26 +174,45 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v6
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: https://ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Apply tag to version
         run: ./scripts/apply-tag.sh
+      - name: Read add-on version
+        id: version
+        run: echo "version=$(sed -n 's/^version:[[:space:]]*"\(.*\)"$/\1/p' addon/config.yaml)" >> "$GITHUB_OUTPUT"
       - name: Build and Publish Home Assistant Add On
-        uses: home-assistant/builder@2026.02.1
+        uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          args: |
-            --amd64 \
-            --aarch64 \
-            --cosign \
-            --target /data/addon
+          arch: ${{ matrix.arch }}
+          context: ./addon
+          image: ${{ env.IMAGE }}-${{ matrix.arch }}
+          image-tags: |
+            ${{ steps.version.outputs.version }}
+            latest
+          version: ${{ steps.version.outputs.version }}
+          build-args: |
+            BUILD_FROM=${{ env.ADDON_BASE_IMAGE }}
+          labels: |
+            io.hass.type=app
+            io.hass.name=Govee to MQTT Bridge
+            io.hass.description=Control Govee Devices
+            io.hass.url=https://github.com/64bitjoe/govee2mqtt
+          cache-gha-scope: addon
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          cosign-base-verify: ${{ env.ADDON_BASE_IMAGE }}
+          cosign-base-identity: ${{ env.ADDON_BASE_IDENTITY }}
+          push: "true"
 
   test-addon:
     if: ${{ ! ( github.event_name == 'push' && github.ref_type == 'tag' ) && github.event_name != 'workflow_dispatch' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
     needs:
       # Note! Despite the dependency edge here to the build steps above,
       # this test-addon build flow will build the addon from the latest
@@ -198,22 +229,39 @@ jobs:
       - build
     permissions:
       contents: read
-      id-token: write
       packages: read
     steps:
       - uses: actions/checkout@v6
-      - name: Login to GHCR
-        uses: docker/login-action@v4
+      - name: Read add-on version
+        id: version
+        run: echo "version=$(sed -n 's/^version:[[:space:]]*"\(.*\)"$/\1/p' addon/config.yaml)" >> "$GITHUB_OUTPUT"
+      # The build-image action only checks the base image's signature when it is
+      # publishing, so check it here too. Otherwise a problem with it would not
+      # show up until release time.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Verify base image signature
+        uses: home-assistant/builder/actions/cosign-verify@2026.09.0
         with:
-          registry: https://ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          image: ${{ env.ADDON_BASE_IMAGE }}
+          cosign-identity: ${{ env.ADDON_BASE_IDENTITY }}
       - name: Test Build Home Assistant Add On
-        uses: home-assistant/builder@2026.02.1
+        uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          args: |
-            --test \
-            --amd64 \
-            --aarch64 \
-            --cosign \
-            --target /data/addon
+          arch: ${{ matrix.arch }}
+          context: ./addon
+          image: ${{ env.IMAGE }}-${{ matrix.arch }}
+          image-tags: |
+            ${{ steps.version.outputs.version }}
+            latest
+          version: ${{ steps.version.outputs.version }}
+          build-args: |
+            BUILD_FROM=${{ env.ADDON_BASE_IMAGE }}
+          labels: |
+            io.hass.type=app
+            io.hass.name=Govee to MQTT Bridge
+            io.hass.description=Control Govee Devices
+            io.hass.url=https://github.com/64bitjoe/govee2mqtt
+          cache-gha-scope: addon
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          push: "false"

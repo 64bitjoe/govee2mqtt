@@ -1,6 +1,6 @@
 use crate::ble::{Base64HexBytes, GoveeBlePacket, HumidifierAutoMode, NotifyHumidifierMode};
 use crate::lan_api::{DeviceColor, DeviceStatus};
-use crate::platform_api::from_json;
+use crate::platform_api::{from_json, DeviceType};
 use crate::service::state::StateHandle;
 use crate::undoc_api::{ms_timestamp, DeviceEntry, LoginAccountResponse, ParsedOneClick};
 use crate::UndocApiArguments;
@@ -459,6 +459,8 @@ async fn run_iot_subscriber(
                         if let Some((sku, device_id)) = packet.sku_and_device() {
                             {
                                 let mut device = state.device_mut(sku, device_id).await;
+                                device.note_iot_report();
+                                let is_fan = device.device_type() == DeviceType::Fan;
                                 let mut state = match device.iot_device_status.clone() {
                                     Some(state) => state,
                                     None => match device.device_state() {
@@ -517,7 +519,10 @@ async fn run_iot_subscriber(
                                                 let b = bytes.as_bytes();
                                                 // H7105 fan state: [AA, 05, 01, SPEED, OSC, ...]
                                                 // Byte 0=0xAA, 1=0x05, 2=0x01 (active slot), 3=speed, 4=oscillation
-                                                if b.len() >= 5
+                                                if !is_fan {
+                                                    // Other appliances use these same
+                                                    // opcodes with different meanings
+                                                } else if b.len() >= 5
                                                     && b[0] == 0xAA
                                                     && b[1] == 0x05
                                                     && b[2] == 0x01
@@ -525,7 +530,7 @@ async fn run_iot_subscriber(
                                                     let speed = b[3];
                                                     let osc = b[4] != 0;
                                                     if speed > 0 {
-                                                        log::info!(
+                                                        log::debug!(
                                                             "Fan state for {sku}: speed={speed} osc={osc}"
                                                         );
                                                         device.set_fan_speed(speed);
@@ -533,14 +538,21 @@ async fn run_iot_subscriber(
                                                     }
                                                 }
                                                 // H7105 oscillation: [AA, 1D, OSC, param0, param1, param2, param3, ...]
-                                                else if b.len() >= 3 && b[0] == 0xAA && b[1] == 0x1D {
+                                                else if b.len() >= 3
+                                                    && b[0] == 0xAA
+                                                    && b[1] == 0x1D
+                                                {
                                                     let osc = b[2] != 0;
-                                                    log::info!(
+                                                    log::debug!(
                                                         "Fan oscillation for {sku}: osc={osc}"
                                                     );
                                                     device.fan_oscillate = Some(osc);
-                                                    // Cache bytes 3-6 for use in the write command
-                                                    if b.len() >= 7 {
+                                                    // Cache the sweep range (bytes 3-6) for use in
+                                                    // the write command. Ignore a blank one, so that
+                                                    // turning oscillation off doesn't forget it.
+                                                    if b.len() >= 7
+                                                        && b[3..7].iter().any(|&v| v != 0)
+                                                    {
                                                         device.fan_oscillate_params =
                                                             Some([b[3], b[4], b[5], b[6]]);
                                                     }
@@ -559,53 +571,6 @@ async fn run_iot_subscriber(
                                                 );
                                             }
                                         }
-                                    }
-
-                                    // Cache the full op.command for fan speed replay,
-                                    // but ONLY from "status" responses (full 21-packet state
-                                    // dumps). multiSync echoes are partial and corrupt the cache.
-                                    let is_status_response =
-                                        packet.cmd.as_deref() == Some("status");
-                                    let has_work_mode_slots = is_status_response
-                                        && op.command.iter().any(|c| {
-                                            if let GoveeBlePacket::Generic(ref b) =
-                                                c.decode_for_sku(sku)
-                                            {
-                                                let b = b.as_bytes();
-                                                b.len() >= 2 && b[0] == 0xAA && b[1] == 0x05
-                                            } else {
-                                                false
-                                            }
-                                        });
-                                    log::info!(
-                                        "IoT op cache check for {sku}: cmd={:?} has_work_mode_slots={has_work_mode_slots} cmd_count={}",
-                                        packet.cmd,
-                                        op.command.len()
-                                    );
-                                    if has_work_mode_slots {
-                                        // Log all packet bytes to identify all available opcodes
-                                        for (idx, c) in op.command.iter().enumerate() {
-                                            if let GoveeBlePacket::Generic(ref hb) =
-                                                c.decode_for_sku(sku)
-                                            {
-                                                let b = hb.as_bytes();
-                                                log::info!(
-                                                    "Full status slot[{idx}] opcode={:02X?} bytes={:02X?}",
-                                                    &b[..b.len().min(3)],
-                                                    b
-                                                );
-                                            }
-                                        }
-                                        let all_b64: Vec<String> = op
-                                            .command
-                                            .iter()
-                                            .flat_map(|c: &Base64HexBytes| c.base64())
-                                            .collect();
-                                        device.fan_iot_op_commands = all_b64;
-                                        log::info!(
-                                            "Cached {} IoT op slots for {sku}",
-                                            device.fan_iot_op_commands.len()
-                                        );
                                     }
                                 }
 

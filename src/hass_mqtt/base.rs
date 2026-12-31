@@ -8,6 +8,9 @@ const URL: &str = "https://github.com/wez/govee2mqtt";
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct EntityConfig {
+    /// Left empty by entities that publish a list of `availability`
+    /// topics instead; HASS rejects configs that specify both.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub availability_topic: String,
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

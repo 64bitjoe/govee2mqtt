@@ -236,8 +236,7 @@ fn load_quirks() -> HashMap<String, Quirk> {
             .with_rgb()
             .with_brightness(),
         // Tower fan - only available via IoT API
-        Quirk::fan("H7105")
-            .with_iot_api_support(true),
+        Quirk::fan("H7105").with_iot_api_support(true),
         Quirk::space_heater("H7130")
             .with_platform_temperature_sensor_units(TemperatureUnits::Fahrenheit),
         Quirk::space_heater("H7131")
