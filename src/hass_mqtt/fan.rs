@@ -32,6 +32,19 @@ pub struct FanConfig {
     /// we will publish the current speed percentage here
     pub percentage_state_topic: String,
 
+    /// HASS will publish here to start or stop oscillation
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oscillation_command_topic: Option<String>,
+    /// we will publish whether the fan is oscillating here
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oscillation_state_topic: Option<String>,
+    pub payload_oscillation_on: &'static str,
+    pub payload_oscillation_off: &'static str,
+
+    /// The fan is available only if both the bridge and the fan are
+    pub availability: Vec<AvailabilityTopic>,
+    pub availability_mode: &'static str,
+
     pub optimistic: bool,
 
     /// The list of supported preset modes
@@ -40,6 +53,14 @@ pub struct FanConfig {
 
     pub state_topic: String,
 }
+
+#[derive(Serialize, Clone, Debug)]
+pub struct AvailabilityTopic {
+    pub topic: String,
+}
+
+const OSCILLATE_ON: &str = "oscillate";
+const OSCILLATE_OFF: &str = "fixed";
 
 #[derive(Clone)]
 pub struct Fan {
@@ -60,17 +81,34 @@ impl Fan {
         );
 
         let state_topic = format!("gv2mqtt/fan/{id}/state", id = topic_safe_id(device));
-        let mode_state_topic = format!(
-            "gv2mqtt/fan/{id}/notify-mode",
-            id = topic_safe_id(device)
-        );
+        let mode_state_topic = format!("gv2mqtt/fan/{id}/notify-mode", id = topic_safe_id(device));
         let mode_command_topic = format!("gv2mqtt/fan/{id}/set-mode", id = topic_safe_id(device));
         let percentage_command_topic =
             format!("gv2mqtt/fan/{id}/set-speed", id = topic_safe_id(device));
-        let percentage_state_topic = format!(
-            "gv2mqtt/fan/{id}/notify-speed",
-            id = topic_safe_id(device)
-        );
+        let percentage_state_topic =
+            format!("gv2mqtt/fan/{id}/notify-speed", id = topic_safe_id(device));
+
+        // Fans that the Platform API doesn't know about (e.g. H7105) are
+        // controlled by fan_set_oscillate via IoT.
+        let can_oscillate = match &device.http_device_info {
+            Some(info) => info.capability_by_instance("oscillationToggle").is_some(),
+            None => true,
+        };
+        let oscillation_topic = |suffix: &str| {
+            can_oscillate.then(|| format!("gv2mqtt/fan/{id}/{suffix}", id = topic_safe_id(device)))
+        };
+        let oscillation_command_topic = oscillation_topic("set-oscillation");
+        let oscillation_state_topic = oscillation_topic("notify-oscillation");
+
+        // We can only judge the responsiveness of fans that we talk to via IoT
+        let mut availability = vec![AvailabilityTopic {
+            topic: availability_topic(),
+        }];
+        if use_iot {
+            availability.push(AvailabilityTopic {
+                topic: fan_availability_topic(device),
+            });
+        }
 
         let unique_id = format!("gv2mqtt-{id}-fan", id = topic_safe_id(device));
 
@@ -94,7 +132,10 @@ impl Fan {
 
         // For BLE-only fans without Platform API (e.g. H7105), default to 12 speeds.
         // homebridge-govee confirms H7105 supports speeds 1–12 via ptReal 33 05 01 <speed>.
-        if speed_range_min.is_none() && speed_range_max.is_none() && device.http_device_info.is_none() {
+        if speed_range_min.is_none()
+            && speed_range_max.is_none()
+            && device.http_device_info.is_none()
+        {
             speed_range_min = Some(1);
             speed_range_max = Some(12);
         }
@@ -108,7 +149,8 @@ impl Fan {
         Ok(Self {
             fan: FanConfig {
                 base: EntityConfig {
-                    availability_topic: availability_topic(),
+                    // Superseded by `availability`, below
+                    availability_topic: String::new(),
                     name: if matches!(device.device_type(), DeviceType::Fan) {
                         None
                     } else {
@@ -130,12 +172,22 @@ impl Fan {
                 mode_state_topic,
                 preset_modes,
                 state_topic,
+                oscillation_command_topic,
+                oscillation_state_topic,
+                payload_oscillation_on: OSCILLATE_ON,
+                payload_oscillation_off: OSCILLATE_OFF,
+                availability,
+                availability_mode: "all",
                 optimistic,
             },
             device_id: device.id.to_string(),
             state: state.clone(),
         })
     }
+}
+
+fn fan_availability_topic(device: &ServiceDevice) -> String {
+    format!("gv2mqtt/fan/{id}/availability", id = topic_safe_id(device))
 }
 
 #[async_trait]
@@ -151,28 +203,45 @@ impl EntityInstance for Fan {
             .await
             .expect("device to exist");
 
-        // Broadcast power state
-        let is_on = device.device_state().map(|s| s.on).unwrap_or(false);
         client
             .publish(
-                &self.fan.state_topic,
-                if is_on { "ON" } else { "OFF" },
+                fan_availability_topic(&device),
+                if device.is_responding_via_iot() {
+                    "online"
+                } else {
+                    "offline"
+                },
             )
             .await?;
+
+        // Broadcast power state, but only if we know it: claiming that a fan
+        // is off when we've never heard from it is worse than saying nothing.
+        if let Some(state) = device.device_state() {
+            client
+                .publish(&self.fan.state_topic, if state.on { "ON" } else { "OFF" })
+                .await?;
+        }
+
+        // Broadcast oscillation
+        if let (Some(topic), Some(oscillating)) =
+            (&self.fan.oscillation_state_topic, device.fan_oscillate)
+        {
+            client
+                .publish(
+                    topic,
+                    if oscillating {
+                        OSCILLATE_ON
+                    } else {
+                        OSCILLATE_OFF
+                    },
+                )
+                .await?;
+        }
 
         // Broadcast speed
         if let Some(speed) = device.target_fan_speed {
             client
                 .publish(&self.fan.percentage_state_topic, speed.to_string())
-                .await?;
-        } else {
-            let guessed = self.fan.speed_range_min.unwrap_or(0);
-            self.state
-                .device_mut(&device.sku, &device.id)
-                .await
-                .set_fan_speed(guessed);
-            client
-                .publish(&self.fan.percentage_state_topic, guessed.to_string())
                 .await?;
         }
 
@@ -241,12 +310,38 @@ pub async fn mqtt_fan_set_oscillation(
     Params(IdParameter { id }): Params<IdParameter>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
-    // Home Assistant sends "oscillate" or "fixed"
-    let on = oscillate.eq_ignore_ascii_case("oscillate");
+    let on = oscillate.eq_ignore_ascii_case(OSCILLATE_ON);
     log::info!("mqtt_fan_set_oscillation: {id}: {on}");
     let device = state.resolve_device_for_control(&id).await?;
 
     state.fan_set_oscillate(&device, on).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn fan_discovery_config() {
+        let state: StateHandle = Arc::new(crate::service::state::State::new());
+        let device = ServiceDevice::new("H7105", "AA:BB:CC:DD:EE:FF:42:2A");
+        let fan = Fan::new(&device, &state).await.unwrap();
+        let config = serde_json::to_value(&fan.fan).unwrap();
+
+        // HASS rejects a config that has both forms of availability
+        assert!(config.get("availability_topic").is_none());
+        assert_eq!(config["availability"][0]["topic"], availability_topic());
+
+        // These must match what the command handler accepts and we publish
+        assert_eq!(
+            config["oscillation_command_topic"],
+            "gv2mqtt/fan/AABBCCDDEEFF422A/set-oscillation"
+        );
+        assert_eq!(config["payload_oscillation_on"], OSCILLATE_ON);
+        assert_eq!(config["payload_oscillation_off"], OSCILLATE_OFF);
+        assert_eq!(config["speed_range_max"], 12);
+    }
 }

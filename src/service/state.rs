@@ -204,9 +204,18 @@ impl State {
                             // However, if the device is offline, nothing will change our state.
                             // Let's explicitly mark the device as having been polled so that
                             // we don't keep sending a request every minute.
-                            self.device_mut(&device.sku, &device.id)
-                                .await
-                                .set_last_polled();
+                            let lost_contact = {
+                                let mut device = self.device_mut(&device.sku, &device.id).await;
+                                device.set_last_polled();
+                                device.unanswered_iot_polls =
+                                    device.unanswered_iot_polls.saturating_add(1);
+                                device.device_type() == DeviceType::Fan
+                                    && !device.is_responding_via_iot()
+                            };
+                            if lost_contact {
+                                // Nothing else will tell HASS that it went away
+                                self.notify_of_state_change(&device.id).await?;
+                            }
 
                             return Ok(true);
                         }
@@ -247,6 +256,11 @@ impl State {
                     .context("state.notify_of_state_change")?;
                 return Ok(true);
             }
+            // The Platform API doesn't know about this device, and that won't
+            // change by asking again on every pass of the polling loop.
+            self.device_mut(&device.sku, &device.id)
+                .await
+                .set_last_polled();
         } else {
             log::trace!(
                 "device {device} wanted a status update, but there is no platform client available"
@@ -378,6 +392,16 @@ impl State {
                             dev.set_iot_device_status(status);
                         }
                         self.notify_of_state_change(&device.id).await?;
+
+                        // That was only a guess: ask the fan what it actually did
+                        let state = self.clone();
+                        let device = device.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(FAN_CONFIRM_DELAY).await;
+                            if let Err(err) = state.poll_iot_api(&device).await {
+                                log::error!("confirming power state of {device}: {err:#}");
+                            }
+                        });
                     }
 
                     return Ok(());
@@ -599,26 +623,19 @@ impl State {
         }
 
         // IoT API for BLE-only fans like H7105.
-        // H7105 uses multiSync with opcode 0x3A (not ptReal with 0x33).
-        // Write format: [0x3A, 0x1D, on/off, param0, param1, param2, param3, 0x01]
-        // where params are bytes 3-6 from the cached AA 1D status packet.
-        // Byte 7 (0x01) mirrors the constant flag seen at position [7] in
-        // all observed AA 1D status packets regardless of oscillation state.
-        // Discovered from homebridge-govee (bwp91) fan-H7105.js internalSwingUpdate.
+        // See homebridge-govee fan-H7105.js internalSwingUpdate, which sends
+        // both the ptReal and multiSync forms; firmware ignores the one that
+        // it doesn't implement.
         if let Some(iot) = self.get_iot_client().await {
             if let Some(info) = &device.undoc_device_info {
-                let osc = if on { 1u8 } else { 0u8 };
-                let params = device
-                    .fan_oscillate_params
-                    .unwrap_or([0x03, 0x3C, 0x05, 0x46]);
-                log::info!(
-                    "Using IoT multiSync to set {device} oscillation to {on} (params={params:02X?})"
-                );
-                let packet = Base64HexBytes::with_bytes(vec![
-                    0x3A, 0x1D, osc, params[0], params[1], params[2], params[3], 0x01,
-                ])
-                .base64();
-                iot.send_multi_sync(&info.entry, packet).await?;
+                log::info!("Using IoT API to set {device} oscillation to {on}");
+                let range = device.fan_oscillate_params;
+                let real = fan_oscillation_packet(0x33, on, range);
+                iot.send_real(&info.entry, Base64HexBytes::with_bytes(real).base64())
+                    .await?;
+                let sync = fan_oscillation_packet(0x3A, on, range);
+                iot.send_multi_sync(&info.entry, Base64HexBytes::with_bytes(sync).base64())
+                    .await?;
                 self.device_mut(&device.sku, &device.id)
                     .await
                     .fan_oscillate = Some(on);
@@ -807,6 +824,39 @@ impl State {
         }
 
         Ok(())
+    }
+}
+
+/// How long to give a fan to act on a command before asking for its state
+const FAN_CONFIRM_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(2);
+
+/// Builds the command that starts or stops a tower fan's oscillation.
+/// `range` is the sweep range that the fan last reported. It must only be
+/// sent when turning oscillation on: given a range with an "off" command,
+/// the fan carries on oscillating.
+/// <https://github.com/homebridge-plugins/homebridge-govee/issues/1334>
+fn fan_oscillation_packet(opcode: u8, on: bool, range: Option<[u8; 4]>) -> Vec<u8> {
+    let mut packet = vec![opcode, 0x1D, on as u8];
+    if on {
+        packet.extend(range.into_iter().flatten());
+    }
+    packet
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn oscillation_packets() {
+        let range = Some([0x03, 0x3C, 0x05, 0x46]);
+        assert_eq!(
+            fan_oscillation_packet(0x3A, true, range),
+            vec![0x3A, 0x1D, 1, 0x03, 0x3C, 0x05, 0x46]
+        );
+        assert_eq!(fan_oscillation_packet(0x3A, true, None), vec![0x3A, 0x1D, 1]);
+        // The range must never accompany "off"
+        assert_eq!(fan_oscillation_packet(0x33, false, range), vec![0x33, 0x1D, 0]);
     }
 }
 
